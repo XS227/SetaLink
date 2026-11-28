@@ -143,6 +143,11 @@ export const useVpnStore = create<VpnState>((set, get) => {
   let stabilityTimer: ReturnType<typeof setTimeout> | null = null;
   let stabilityGeneration = 0;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  // True when the attempt in flight uses Auto Mode's stored winning config.
+  // That config is persisted and skips the protocol ladder, so when it stops
+  // working (SNI burned, node keys rotated) it must be dropped, or every
+  // connect to that node fails straight into node failover.
+  let attemptUsesAutoWinner = false;
 
   function cancelStabilityReset() {
     stabilityGeneration++;
@@ -653,6 +658,19 @@ export const useVpnStore = create<VpnState>((set, get) => {
       // Never applies to REAL SSH — it has no Reality/XHTTP/WebSocket variants;
       // a failure there goes straight to node failover below (unless it's the
       // user's own manual SSH pick — see isManualRealSshSelection).
+      if (attemptUsesAutoWinner && get().selectedServer?.transport !== 'real_ssh') {
+        attemptUsesAutoWinner = false;
+        try {
+          // eslint-disable-next-line @typescript-eslint/no-var-requires
+          const { useAIStore } = require('./aiStore');
+          useAIStore.getState().setWinningConfig(null);
+          useAIStore.getState().addLogEntry(`Saved Auto Mode route failed (${message}) — trying the standard routes`, 'warn');
+        } catch {}
+        set({ _fallbackActive: true, _fallbackIdx: 0, smartStatus: 'Saved route failed → trying standard routes…' });
+        scheduleReconnect(800);
+        return;
+      }
+
       const { _fallbackActive, _fallbackIdx, selectedServer } = get();
       const nextIdx = _fallbackIdx + 1;
       if (_fallbackActive && nextIdx < FALLBACK_PROTOCOLS.length && selectedServer?.transport !== 'real_ssh') {
@@ -721,6 +739,7 @@ export const useVpnStore = create<VpnState>((set, get) => {
 
     getConnectConfig: () => {
       const { selectedServer, selectedProtocol, _fallbackActive, _fallbackIdx } = get();
+      attemptUsesAutoWinner = false;
       if (!selectedServer) return null;
 
       // If Auto Mode found a validated winning config for this server, use it directly.
@@ -732,6 +751,7 @@ export const useVpnStore = create<VpnState>((set, get) => {
         if (winner?.serverId === selectedServer.id && winner.configJson) {
           // AI already validated a winner — disable our fallback loop.
           set({ _fallbackActive: false, _fallbackIdx: 0 });
+          attemptUsesAutoWinner = true;
           return winner.configJson;
         }
       } catch {}

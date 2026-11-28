@@ -340,7 +340,7 @@ export async function runAutoConnect(
   mode:     'auto' | 'iran',
   onUpdate: (status: AutoConnectStatus, profiles: AutoProfile[]) => void,
 ): Promise<AutoConnectResult> {
-  return _runPass(server, creds, adapter, mode, onUpdate, 0);
+  return _runPass(server, creds, adapter, mode, onUpdate, 0, () => false, () => false);
 }
 
 // ── Autonomous retry loop (Phase 5) ──────────────────────────────────────────
@@ -359,9 +359,15 @@ export function runAutoConnectLoop(
   adapter:  VpnAdapter,
   mode:     'auto' | 'iran',
   onUpdate: (status: AutoConnectStatus, profiles: AutoProfile[]) => void,
-): { promise: Promise<AutoConnectResult>; cancel: () => void } {
+): { promise: Promise<AutoConnectResult>; cancel: (teardown?: boolean) => void } {
   let cancelled = false;
+  // teardown=false when a new run replaces this one: the new run drives the
+  // same native tunnel, so this run must not disconnect it.
+  let teardownOnCancel = true;
   let lastResult: AutoConnectResult | null = null;
+  // Wakes the back-off sleep early when cancel() is called.
+  let wake: (() => void) | null = null;
+  const isCancelled = () => cancelled;
 
   const promise = (async () => {
     let retryCount = 0;
@@ -370,10 +376,16 @@ export function runAutoConnectLoop(
       // Invalidate remote config after first failure so we re-fetch fresh priorities
       if (retryCount > 0) invalidateRemoteConfig();
 
-      const result = await _runPass(server, creds, adapter, mode, onUpdate, retryCount);
+      const result = await _runPass(server, creds, adapter, mode, onUpdate, retryCount, isCancelled,
+        () => teardownOnCancel);
       lastResult = result;
 
-      if (result.success || cancelled) return result;
+      // A cancelled run must never report success: the caller would then
+      // store the winner and reconnect the VPN after the user pressed stop
+      // (or after a newer run replaced this one). _runPass already tore down
+      // any tunnel it brought up after the cancel.
+      if (cancelled) return { ...result, success: false, probeOk: false, winnerId: null, winnerConfig: null };
+      if (result.success) return result;
 
       retryCount++;
       const delayMs = RETRY_DELAYS_MS[Math.min(retryCount - 1, RETRY_DELAYS_MS.length - 1)]!;
@@ -389,10 +401,16 @@ export function runAutoConnectLoop(
         error: retryMsg,
       }, result.profiles);
 
-      await sleep(delayMs);
+      await new Promise<void>(resolve => {
+        const t = setTimeout(() => { wake = null; resolve(); }, delayMs);
+        wake = () => { clearTimeout(t); wake = null; resolve(); };
+      });
     }
 
-    return lastResult ?? {
+    if (lastResult) {
+      return { ...lastResult, success: false, probeOk: false, winnerId: null, winnerConfig: null };
+    }
+    return {
       success: false, probeOk: false, profiles: [],
       winnerId: null, winnerConfig: null,
       durationMs: 0, ranAt: Date.now(), retryCount: 0,
@@ -401,7 +419,7 @@ export function runAutoConnectLoop(
 
   return {
     promise,
-    cancel: () => { cancelled = true; },
+    cancel: (teardown = true) => { cancelled = true; teardownOnCancel = teardown; wake?.(); },
   };
 }
 
@@ -414,6 +432,8 @@ async function _runPass(
   mode:       'auto' | 'iran',
   onUpdate:   (status: AutoConnectStatus, profiles: AutoProfile[]) => void,
   retryCount: number,
+  isCancelled: () => boolean,
+  teardownOnCancel: () => boolean,
 ): Promise<AutoConnectResult> {
   const ranAt = Date.now();
 
@@ -465,7 +485,7 @@ async function _runPass(
   for (let i = 0; i < profiles.length; i++) {
     const p = profiles[i]!;
 
-    if (probeWinnerId) {
+    if (probeWinnerId || isCancelled()) {
       p.status = 'skipped';
       continue;
     }
@@ -477,13 +497,23 @@ async function _runPass(
     }, [...profiles]);
 
     const t0 = Date.now();
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
         p.emergency ? adapter.connectEmergency(p.configJson) : adapter.connect(p.configJson),
-        new Promise<never>((_, rej) =>
-          setTimeout(() => rej(new Error(`Timeout after ${CONNECT_TIMEOUT_MS / 1000}s`)), CONNECT_TIMEOUT_MS)
-        ),
+        new Promise<never>((_, rej) => {
+          timeoutId = setTimeout(() => rej(new Error(`Timeout after ${CONNECT_TIMEOUT_MS / 1000}s`)), CONNECT_TIMEOUT_MS);
+        }),
       ]);
+      clearTimeout(timeoutId);
+
+      // Cancelled while this profile was connecting: take the test tunnel
+      // down again instead of leaving it up behind the user's back.
+      if (isCancelled()) {
+        p.status = 'skipped';
+        if (teardownOnCancel()) { try { await adapter.disconnect(); } catch {} }
+        continue;
+      }
 
       const probeOk         = getLastConnectProbeOk();
       const failureCategory = getLastConnectFailureCategory();
@@ -524,6 +554,13 @@ async function _runPass(
       }, [...profiles]);
 
     } catch (e: unknown) {
+      clearTimeout(timeoutId);
+      if (isCancelled()) {
+        // Not a real failure of this profile: don't record it or report it.
+        p.status = 'skipped';
+        if (teardownOnCancel()) { try { await adapter.disconnect(); } catch {} }
+        continue;
+      }
       p.latencyMs = Date.now() - t0;
       p.testedAt  = Date.now();
       const errMsg = e instanceof Error ? e.message : String(e);

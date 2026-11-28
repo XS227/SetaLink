@@ -189,14 +189,18 @@ export function SmartAIScreen({ onNavigate, activeTab }: Props) {
 
   const isAutoMode = activeMode === 'auto' || activeMode === 'iran';
   // Holds the cancel function for the running loop
-  const autoLoopCancelRef = useRef<(() => void) | null>(null);
+  const autoLoopCancelRef = useRef<((teardown?: boolean) => void) | null>(null);
+  // Increments on every start/stop, so a superseded or cancelled run can
+  // no longer write status, store a winner or reconnect the VPN.
+  const autoRunIdRef = useRef(0);
 
   // Cancel loop when screen unmounts or user manually stops
   useEffect(() => {
-    return () => { autoLoopCancelRef.current?.(); };
+    return () => { autoRunIdRef.current++; autoLoopCancelRef.current?.(); };
   }, []);
 
   const stopAutoConnectFlow = useCallback(() => {
+    autoRunIdRef.current++;
     autoLoopCancelRef.current?.();
     autoLoopCancelRef.current = null;
     clearAutoConnect();
@@ -207,9 +211,12 @@ export function SmartAIScreen({ onNavigate, activeTab }: Props) {
     const creds = getImportedCreds(selectedServer.id);
     if (!creds) return;
 
-    // Cancel any running loop before starting a new one
-    autoLoopCancelRef.current?.();
+    // Cancel any running loop before starting a new one. teardown=false: the
+    // new run takes over the tunnel, the old one must not disconnect it.
+    autoLoopCancelRef.current?.(false);
     autoLoopCancelRef.current = null;
+    const runId = ++autoRunIdRef.current;
+    const isCurrent = () => autoRunIdRef.current === runId;
 
     clearAutoConnect();
     startAutoConnect(activeMode as 'auto' | 'iran');
@@ -221,12 +228,13 @@ export function SmartAIScreen({ onNavigate, activeTab }: Props) {
       creds,
       adapter,
       activeMode as 'auto' | 'iran',
-      (status, profiles) => updateAutoStatus(status, profiles as any),
+      (status, profiles) => { if (isCurrent()) updateAutoStatus(status, profiles as any); },
     );
     autoLoopCancelRef.current = cancel;
 
     try {
       const result = await promise;
+      if (!isCurrent()) return;
       autoLoopCancelRef.current = null;
 
       setAutoResult({
@@ -250,9 +258,10 @@ export function SmartAIScreen({ onNavigate, activeTab }: Props) {
         // so session tracking, watchdog, and stats all work correctly.
         try { await adapter.disconnect(); } catch {}
         await new Promise<void>(resolve => setTimeout(resolve, 500));
-        vpnConnect();
+        if (isCurrent()) vpnConnect();
       }
     } catch {
+      if (!isCurrent()) return;
       autoLoopCancelRef.current = null;
       setAutoResult({ winnerId: null, probeOk: false, durationMs: 0 });
     }
